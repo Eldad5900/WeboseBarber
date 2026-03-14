@@ -1,0 +1,164 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && request.auth.token.admin == true;
+    }
+
+    // Temporary relaxed admin policy for current app setup:
+    // any signed-in user can access admin-write flows.
+    function canManageBusiness() {
+      return isSignedIn();
+    }
+
+    function isDateKey(value) {
+      return value is string && value.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isClock(value) {
+      return value is string && value.matches('^([01]\\d|2[0-3]):[0-5]\\d$');
+    }
+
+    function isValidWorkingDay(value) {
+      return value is map
+        && value.keys().hasOnly(['isOpen', 'start', 'end'])
+        && value.isOpen is bool
+        && isClock(value.start)
+        && isClock(value.end);
+    }
+
+    function isValidAppointmentCreate() {
+      return request.resource.data.keys().hasOnly([
+          'dateKey',
+          'startAtMs',
+          'endAtMs',
+          'serviceId',
+          'serviceName',
+          'durationMin',
+          'price',
+          'status',
+          'customerName',
+          'customerPhone',
+          'createdAt'
+        ])
+        && isDateKey(request.resource.data.dateKey)
+        && request.resource.data.startAtMs is int
+        && request.resource.data.endAtMs is int
+        && request.resource.data.endAtMs > request.resource.data.startAtMs
+        && request.resource.data.durationMin is int
+        && request.resource.data.durationMin >= 15
+        && request.resource.data.durationMin <= 180
+        && request.resource.data.serviceId in ['beard', 'haircut', 'haircut_beard']
+        && request.resource.data.serviceName is string
+        && request.resource.data.serviceName.size() > 0
+        && request.resource.data.serviceName.size() <= 80
+        && request.resource.data.price is number
+        && request.resource.data.price >= 0
+        && request.resource.data.status == 'booked'
+        && request.resource.data.customerName is string
+        && request.resource.data.customerName.size() >= 2
+        && request.resource.data.customerName.size() <= 80
+        && request.resource.data.customerPhone is string
+        && request.resource.data.customerPhone.size() >= 8
+        && request.resource.data.customerPhone.size() <= 20
+        && request.resource.data.createdAt == request.time;
+    }
+
+    function isValidStatusUpdate() {
+      return request.resource.data.diff(resource.data).changedKeys().hasOnly(['status'])
+        && request.resource.data.status in ['booked', 'cancelled', 'arrived', 'no_show'];
+    }
+
+    match /bookingConfig/{docId} {
+      allow read: if true;
+
+      allow create, update: if canManageBusiness()
+        && docId == 'default'
+        && request.resource.data.keys().hasOnly([
+          'slotIntervalMin',
+          'workingHours',
+          'dateOverrides',
+          'blockedSlotsByDate',
+          'blockedDates',
+          'workOnSaturdays',
+          'workOnJewishHolidays',
+          'advanceDays'
+        ])
+        && (!('slotIntervalMin' in request.resource.data)
+          || (request.resource.data.slotIntervalMin is int
+            && request.resource.data.slotIntervalMin >= 5
+            && request.resource.data.slotIntervalMin <= 60))
+        && (!('advanceDays' in request.resource.data)
+          || (request.resource.data.advanceDays is int
+            && request.resource.data.advanceDays >= 1
+            && request.resource.data.advanceDays <= 180))
+        && (!('blockedDates' in request.resource.data)
+          || (request.resource.data.blockedDates is list
+            && request.resource.data.blockedDates.size() <= 500))
+        && (!('workOnSaturdays' in request.resource.data)
+          || (request.resource.data.workOnSaturdays is bool))
+        && (!('workOnJewishHolidays' in request.resource.data)
+          || (request.resource.data.workOnJewishHolidays is bool))
+        && (!('workingHours' in request.resource.data)
+          || (request.resource.data.workingHours is map
+            && request.resource.data.workingHours.keys().hasOnly(['0', '1', '2', '3', '4', '5', '6'])
+            && isValidWorkingDay(request.resource.data.workingHours['0'])
+            && isValidWorkingDay(request.resource.data.workingHours['1'])
+            && isValidWorkingDay(request.resource.data.workingHours['2'])
+            && isValidWorkingDay(request.resource.data.workingHours['3'])
+            && isValidWorkingDay(request.resource.data.workingHours['4'])
+            && isValidWorkingDay(request.resource.data.workingHours['5'])
+            && isValidWorkingDay(request.resource.data.workingHours['6'])))
+        && (!('dateOverrides' in request.resource.data)
+          || (request.resource.data.dateOverrides is map))
+        && (!('blockedSlotsByDate' in request.resource.data)
+          || (request.resource.data.blockedSlotsByDate is map));
+
+      allow delete: if false;
+    }
+
+    match /appointments/{appointmentId} {
+      // NOTE: public read is enabled because client-side availability currently reads this collection.
+      // For stricter privacy, move availability to Cloud Functions and change this to isAdmin().
+      allow read: if true;
+
+      allow create: if isValidAppointmentCreate();
+
+      allow update: if canManageBusiness() && isValidStatusUpdate();
+
+      allow delete: if false;
+    }
+
+    match /contactRequests/{requestId} {
+      allow create: if request.resource.data.keys().hasOnly([
+          'firstName',
+          'phone',
+          'message',
+          'createdAt',
+          'status'
+        ])
+        && request.resource.data.firstName is string
+        && request.resource.data.firstName.size() >= 2
+        && request.resource.data.firstName.size() <= 80
+        && request.resource.data.phone is string
+        && request.resource.data.phone.size() >= 8
+        && request.resource.data.phone.size() <= 20
+        && request.resource.data.message is string
+        && request.resource.data.message.size() >= 2
+        && request.resource.data.message.size() <= 2000
+        && request.resource.data.status == 'new'
+        && request.resource.data.createdAt == request.time;
+
+      allow read, update: if canManageBusiness();
+      allow delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
